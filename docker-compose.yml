@@ -1,0 +1,200 @@
+services:
+  zookeeper:
+    image: apachepulsar/pulsar:3.1.0
+    container_name: pulsar-zookeeper
+    command: bin/pulsar zookeeper
+    healthcheck:
+      test: ["CMD-SHELL", "echo ruok | nc -w 2 localhost 2181 | grep imok >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    networks:
+      - investimentos
+
+  pulsar-broker:
+    image: apachepulsar/pulsar:3.1.0
+    container_name: pulsar-broker
+    command: >
+      bash -c "bin/apply-config-from-env.py conf/standalone.conf &&
+      exec bin/pulsar standalone --no-functions-worker"
+    ports:
+      - "6650:6650"
+      - "8080:8080"
+    environment:
+      PULSAR_PREFIX_advertisedAddress: pulsar-broker
+      PULSAR_PREFIX_brokerServicePort: "6650"
+      PULSAR_PREFIX_webServicePort: "8080"
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bin/pulsar-admin --admin-url http://localhost:8080 brokers healthcheck >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    networks:
+      - investimentos
+
+  pulsar-init:
+    image: apachepulsar/pulsar:3.1.0
+    container_name: pulsar-init
+    command: >
+      bash -c "
+      bin/pulsar-admin --admin-url http://pulsar-broker:8080 topics create persistent://public/default/raw-market-events || true;
+      bin/pulsar-admin --admin-url http://pulsar-broker:8080 topics create persistent://public/default/opportunities-conservador || true;
+      bin/pulsar-admin --admin-url http://pulsar-broker:8080 topics create persistent://public/default/opportunities-moderado || true;
+      bin/pulsar-admin --admin-url http://pulsar-broker:8080 topics create persistent://public/default/opportunities-arrojado || true;
+      bin/pulsar-admin --admin-url http://pulsar-broker:8080 topics create persistent://public/default/naive-opportunities || true;
+      echo 'Topicos Pulsar prontos.'
+      "
+    depends_on:
+      pulsar-broker:
+        condition: service_healthy
+    networks:
+      - investimentos
+
+  flink-jobmanager:
+    image: flink:1.18-scala_2.12-java11
+    container_name: flink-jobmanager
+    command: jobmanager
+    ports:
+      - "8081:8081"
+    environment:
+      JOB_MANAGER_RPC_ADDRESS: flink-jobmanager
+    healthcheck:
+      test: ["CMD-SHELL", "flink list -m localhost:8081 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+    networks:
+      - investimentos
+
+  flink-taskmanager:
+    image: flink:1.18-scala_2.12-java11
+    container_name: flink-taskmanager
+    command: taskmanager
+    environment:
+      JOB_MANAGER_RPC_ADDRESS: flink-jobmanager
+    depends_on:
+      flink-jobmanager:
+        condition: service_healthy
+    networks:
+      - investimentos
+
+  cep-engine:
+    build: ./cep-engine
+    container_name: cep-engine
+    environment:
+      PULSAR_URL: pulsar://pulsar-broker:6650
+      PULSAR_ADMIN_URL: http://pulsar-broker:8080
+      FLINK_JOBMANAGER: flink-jobmanager:8081
+    depends_on:
+      pulsar-init:
+        condition: service_completed_successfully
+      flink-jobmanager:
+        condition: service_healthy
+      flink-taskmanager:
+        condition: service_started
+    networks:
+      - investimentos
+
+  ingester:
+    build: ./ingester
+    container_name: ingester
+    env_file:
+      - path: .env.example
+      - path: .env
+        required: false
+    environment:
+      PULSAR_URL: pulsar://pulsar-broker:6650
+    depends_on:
+      pulsar-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - investimentos
+
+  notifier-conservador:
+    build: ./notifier
+    container_name: notifier-conservador
+    environment:
+      PULSAR_URL: pulsar://pulsar-broker:6650
+      PERFIL: conservador
+    depends_on:
+      pulsar-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - investimentos
+
+  notifier-moderado:
+    build: ./notifier
+    container_name: notifier-moderado
+    environment:
+      PULSAR_URL: pulsar://pulsar-broker:6650
+      PERFIL: moderado
+    depends_on:
+      pulsar-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - investimentos
+
+  notifier-arrojado:
+    build: ./notifier
+    container_name: notifier-arrojado
+    environment:
+      PULSAR_URL: pulsar://pulsar-broker:6650
+      PERFIL: arrojado
+    depends_on:
+      pulsar-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - investimentos
+
+  frontend:
+    build: ./frontend
+    container_name: frontend
+    ports:
+      - "8501:8501"
+    environment:
+      PULSAR_URL: pulsar://pulsar-broker:6650
+    depends_on:
+      pulsar-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - investimentos
+
+  naive-server:
+    build: ./comparison
+    container_name: naive-server
+    command: python naive_server.py
+    environment:
+      PULSAR_URL: pulsar://pulsar-broker:6650
+    depends_on:
+      pulsar-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - investimentos
+
+  naive-client:
+    build: ./comparison
+    container_name: naive-client
+    command: python naive_client.py
+    environment:
+      PULSAR_URL: pulsar://pulsar-broker:6650
+    depends_on:
+      pulsar-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - investimentos
+
+networks:
+  investimentos:
+    driver: bridge
